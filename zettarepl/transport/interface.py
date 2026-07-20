@@ -164,6 +164,8 @@ class ReplicationProcess:
 
         self.logger = PrefixLoggerAdapter(self.transport.logger, f"replication_process:{replication_task_id}")
 
+        self.async_exec_factory = None
+        self.task_metrics = None
         self.progress_observers = []
         self.warning_observers = []
 

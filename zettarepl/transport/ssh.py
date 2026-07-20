@@ -9,7 +9,6 @@ from zettarepl.replication.error import RecoverableReplicationError
 from zettarepl.replication.task.direction import ReplicationDirection
 from zettarepl.utils.shlex import implode, pipe
 
-from .async_exec_tee import AsyncExecTee
 from .base_ssh import BaseSshTransport, PATH
 from .encryption_context import EncryptionContext
 from .interface import *
@@ -141,13 +140,13 @@ class SshReplicationProcess(ReplicationProcess, ProgressReportMixin):
                 ])
 
             if self.direction == ReplicationDirection.PUSH:
-                commands = [send, cmd + [implode(["sh", "-c", f"{PATH} " + implode(recv)])]]
+                recv = cmd + [implode(["sh", "-c", f"{PATH} " + implode(recv)])]
             elif self.direction == ReplicationDirection.PULL:
-                commands = [cmd + [implode(["sh", "-c", f"{PATH} " + implode(send)])], recv]
+                send = cmd + [implode(["sh", "-c", f"{PATH} " + implode(send)])]
             else:
                 raise ValueError(f"Invalid replication direction: {self.direction!r}")
 
-            self.async_exec = AsyncExecTee(self.local_shell, pipe(*commands))
+            self.async_exec = self.async_exec_factory(self.local_shell, send, recv, self.task_metrics)
             self.async_exec.run()
 
             if report_progress:

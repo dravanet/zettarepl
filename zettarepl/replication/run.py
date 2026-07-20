@@ -66,10 +66,12 @@ class GlobalReplicationContext:
 
 
 class ReplicationContext:
-    def __init__(self, context: GlobalReplicationContext, transport: Transport, shell: Shell):
+    def __init__(self, context: GlobalReplicationContext, transport: Transport, shell: Shell,
+                 async_exec_factory=None):
         self.context = context
         self.transport = transport
         self.shell = shell
+        self.async_exec_factory = async_exec_factory
         self.datasets = None
         self.datasets_encrypted = None
         self.datasets_readonly = None
@@ -134,7 +136,8 @@ class ReplicationStep(ReplicationStepTemplate):
 
 
 def run_replication_tasks(now: datetime, local_shell: LocalShell, transport: Transport, remote_shell: Shell,
-                          replication_tasks: [ReplicationTask], observer=None):
+                          replication_tasks: [ReplicationTask], metrics_collector, observer=None,
+                          async_exec_factory=None):
     contexts = defaultdict(lambda: GlobalReplicationContext(now))
 
     replication_tasks_parts = calculate_replication_tasks_parts(replication_tasks)
@@ -151,8 +154,8 @@ def run_replication_tasks(now: datetime, local_shell: LocalShell, transport: Tra
         if replication_task.id in failed_replication_tasks_ids:
             continue
 
-        local_context = ReplicationContext(contexts[replication_task], None, local_shell)
-        remote_context = ReplicationContext(contexts[replication_task], transport, remote_shell)
+        local_context = ReplicationContext(contexts[replication_task], None, local_shell, async_exec_factory)
+        remote_context = ReplicationContext(contexts[replication_task], transport, remote_shell, async_exec_factory)
 
         if replication_task.direction == ReplicationDirection.PUSH:
             src_context = local_context
@@ -162,6 +165,8 @@ def run_replication_tasks(now: datetime, local_shell: LocalShell, transport: Tra
             dst_context = local_context
         else:
             raise ValueError(f"Invalid replication direction: {replication_task.direction!r}")
+
+        task_metrics = metrics_collector.replication_task_metrics(replication_task.id, source_dataset)
 
         if replication_task.id not in started_replication_tasks_ids:
             notify(observer, ReplicationTaskStart(replication_task.id))
@@ -180,7 +185,7 @@ def run_replication_tasks(now: datetime, local_shell: LocalShell, transport: Tra
                 try:
                     retry_contains_partially_complete_state(
                         lambda: run_replication_task_part(replication_task, source_dataset, src_context, dst_context,
-                                                          observer),
+                                                          observer, task_metrics),
                     )
                 except socket.timeout:
                     raise RecoverableReplicationError("Network connection timeout") from None
@@ -249,7 +254,8 @@ def calculate_replication_tasks_parts(replication_tasks):
 
 
 def run_replication_task_part(replication_task: ReplicationTask, source_dataset: str,
-                              src_context: ReplicationContext, dst_context: ReplicationContext, observer):
+                              src_context: ReplicationContext, dst_context: ReplicationContext, observer,
+                              task_metrics):
     target_dataset = get_target_dataset(replication_task, source_dataset)
 
     check_target_existence_and_type(replication_task, source_dataset, src_context, dst_context)
@@ -269,12 +275,12 @@ def run_replication_task_part(replication_task: ReplicationTask, source_dataset:
                                           ReplicationTaskDataProgress(replication_task.id, source_dataset,
                                                                       src_used, dst_used))
     ):
-        resumed = resume_replications(step_templates, observer)
+        resumed = resume_replications(step_templates, task_metrics, observer=observer)
         if resumed:
             step_templates = calculate_replication_step_templates(replication_task, source_dataset,
                                                                   src_context, dst_context)
 
-        run_replication_steps(step_templates, observer)
+        run_replication_steps(step_templates, task_metrics, observer=observer)
 
     if replication_task.mount:
         mount_dst_datasets(dst_context, target_dataset, replication_task.recursive)
@@ -417,11 +423,11 @@ def calculate_replication_step_templates(replication_task: ReplicationTask, sour
     dst_context.datasets_readonly = {}
     dst_context.datasets_receive_resume_tokens = {}
     templates = []
-    for source_dataset in source_datasets:
-        if not replication_task_should_replicate_dataset(replication_task, source_dataset):
+    for src_dataset in source_datasets:
+        if not replication_task_should_replicate_dataset(replication_task, src_dataset):
             continue
 
-        target_dataset = get_target_dataset(replication_task, source_dataset)
+        target_dataset = get_target_dataset(replication_task, src_dataset)
 
         valid_properties = set()
         referenced_properties = (
@@ -430,7 +436,7 @@ def calculate_replication_step_templates(replication_task: ReplicationTask, sour
         )
         if referenced_properties:
             for property, (value, source) in get_properties(
-                src_context.shell, source_dataset, {p: str for p in referenced_properties}, True
+                src_context.shell, src_dataset, {p: str for p in referenced_properties}, True
             ).items():
                 if source == "-":
                     # Invalid properties (like `mountpoint` for VOLUME) will be seen like this
@@ -458,7 +464,7 @@ def calculate_replication_step_templates(replication_task: ReplicationTask, sour
             })
 
         templates.append(
-            ReplicationStepTemplate(replication_task, src_context, dst_context, source_dataset, target_dataset,
+            ReplicationStepTemplate(replication_task, src_context, dst_context, src_dataset, target_dataset,
                                     valid_properties)
         )
 
@@ -488,7 +494,7 @@ def get_datasets_encrypted(shell: Shell, dataset: str, recursive: bool):
         return defaultdict(lambda: False)
 
 
-def resume_replications(step_templates: [ReplicationStepTemplate], observer=None):
+def resume_replications(step_templates: [ReplicationStepTemplate], task_metrics, observer=None):
     resumed = False
     for step_template in step_templates:
         context = step_template.src_context.context
@@ -528,7 +534,8 @@ def resume_replications(step_templates: [ReplicationStepTemplate], observer=None
                     context.snapshots_total_by_replication_step_template[step_template] = 1
 
                 try:
-                    run_replication_step(step_template.instantiate(receive_resume_token=receive_resume_token), observer,
+                    run_replication_step(step_template.instantiate(receive_resume_token=receive_resume_token),
+                                         task_metrics, observer=observer,
                                          observer_snapshot=resumed_snapshot)
                 except ExecException as e:
                     if "used in the initial send no longer exists" in e.stdout:
@@ -551,7 +558,7 @@ def resume_replications(step_templates: [ReplicationStepTemplate], observer=None
     return resumed
 
 
-def run_replication_steps(step_templates: [ReplicationStepTemplate], observer=None):
+def run_replication_steps(step_templates: [ReplicationStepTemplate], task_metrics, observer=None):
     for step_template in step_templates:
         if step_template.replication_task.readonly == ReadOnlyBehavior.REQUIRE:
             if not step_template.dst_context.datasets_readonly.get(step_template.dst_dataset, True):
@@ -671,7 +678,8 @@ def run_replication_steps(step_templates: [ReplicationStepTemplate], observer=No
         plan.append((step_template, incremental_base, snapshots, include_intermediate, encryption))
 
     for step_template, incremental_base, snapshots, include_intermediate, encryption in plan:
-        replicate_snapshots(step_template, incremental_base, snapshots, include_intermediate, encryption, observer)
+        replicate_snapshots(step_template, incremental_base, snapshots, include_intermediate, encryption, observer,
+                            task_metrics)
         handle_readonly(step_template)
 
 
@@ -731,16 +739,16 @@ def check_base_consistency_for_full_replication(
 
 
 def replicate_snapshots(step_template: ReplicationStepTemplate, incremental_base, snapshots, include_intermediate,
-                        encryption, observer):
+                        encryption, observer, task_metrics):
     for snapshot in snapshots:
         step = step_template.instantiate(incremental_base=incremental_base, snapshot=snapshot,
                                          include_intermediate=include_intermediate, encryption=encryption)
-        run_replication_step(step, observer)
+        run_replication_step(step, task_metrics, observer=observer)
         incremental_base = snapshot
         encryption = None
 
 
-def run_replication_step(step: ReplicationStep, observer=None, observer_snapshot=None):
+def run_replication_step(step: ReplicationStep, task_metrics, observer=None, observer_snapshot=None):
     logger.info(
         "For replication task %r: doing %s from %r to %r of snapshot=%r incremental_base=%r include_intermediate=%r "
         "receive_resume_token=%r encryption=%r",
@@ -805,6 +813,8 @@ def run_replication_step(step: ReplicationStep, observer=None, observer_snapshot
         step.replication_task.compressed,
         raw,
     )
+    process.async_exec_factory = step.src_context.async_exec_factory
+    process.task_metrics = task_metrics
     process.add_progress_observer(
         lambda bytes_sent, bytes_total:
             notify(observer, ReplicationTaskSnapshotProgress(
@@ -815,14 +825,18 @@ def run_replication_step(step: ReplicationStep, observer=None, observer_snapshot
     )
     process.add_warning_observer(step.template.src_context.context.add_warning)
     monitor = ReplicationMonitor(step.dst_context.shell, step.dst_dataset)
+    start = time.monotonic()
     try:
         ReplicationProcessRunner(process, monitor).run()
     except ExecException as e:
         if "contains partially-complete state" in e.stdout and step.receive_resume_token:
+            task_metrics.observe_step_error(time.monotonic() - start, str(e))
             raise ContainsPartiallyCompleteState() from None
 
+        task_metrics.observe_step_error(time.monotonic() - start, str(e))
         raise
 
+    task_metrics.observe_step_success(time.monotonic() - start)
     step.template.src_context.context.snapshots_sent_by_replication_step_template[step.template] += 1
     notify(observer, ReplicationTaskSnapshotSuccess(
         step.replication_task.id, step.src_dataset, observer_snapshot,
