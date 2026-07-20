@@ -10,7 +10,6 @@ import subprocess
 from zettarepl.replication.error import ReplicationConfigurationError
 from zettarepl.utils.shlex import pipe
 
-from .async_exec_tee import AsyncExecTee
 from .encryption_context import EncryptionContext
 from .interface import *
 from .progress_report_mixin import ProgressReportMixin
@@ -163,7 +162,7 @@ class LocalReplicationProcess(ReplicationProcess, ProgressReportMixin):
 
         send = self._wrap_send(send)
 
-        self.async_exec = AsyncExecTee(self.local_shell, pipe(send, recv))
+        self.async_exec = self.async_exec_factory(self.local_shell, send, recv, self.task_metrics)
         self.async_exec.run()
 
         if report_progress:

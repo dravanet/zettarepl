@@ -24,6 +24,16 @@ properties:
     patternProperties:
       ^.+$:
         $ref: http://freenas.org/zettarepl/transport.schema.json
+  metrics:
+    type: object
+    additionalProperties: false
+    properties:
+      collect:
+        type: boolean
+      listen:
+        type: string
+      throughput:
+        type: boolean
   replication-tasks:
     type: object
     additionalProperties: false

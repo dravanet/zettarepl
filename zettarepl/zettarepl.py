@@ -4,8 +4,10 @@ from datetime import datetime
 import functools
 import logging
 import threading
+import time
 
 from zettarepl.dataset.relationship import is_child
+from zettarepl.metrics import create_async_exec_factory, create_metrics_collector
 from zettarepl.observer import (notify, PeriodicSnapshotTaskStart, PeriodicSnapshotTaskSuccess,
                                 PeriodicSnapshotTaskError, ReplicationTaskScheduled)
 from zettarepl.replication.run import run_replication_tasks
@@ -51,15 +53,25 @@ def create_zettarepl(definition, clock_args=None):
     scheduler = Scheduler(clock, tz_clock)
     local_shell = LocalShell()
 
-    return Zettarepl(scheduler, local_shell, definition.max_parallel_replication_tasks, definition.use_removal_dates)
+    metrics_collector = create_metrics_collector(definition.metrics_config)
+
+    async_exec_factory = create_async_exec_factory(
+        definition.metrics_config.get("throughput", False)
+    )
+
+    return Zettarepl(scheduler, local_shell, metrics_collector, async_exec_factory,
+                     definition.max_parallel_replication_tasks, definition.use_removal_dates)
 
 
 class Zettarepl:
-    def __init__(self, scheduler, local_shell, max_parallel_replication_tasks=None, use_removal_dates=False):
+    def __init__(self, scheduler, local_shell, metrics_collector, async_exec_factory,
+                 max_parallel_replication_tasks=None, use_removal_dates=False):
         self.scheduler = scheduler
         self.local_shell = local_shell
         self.max_parallel_replication_tasks = max_parallel_replication_tasks
         self.use_removal_dates = use_removal_dates
+        self.metrics_collector = metrics_collector
+        self.async_exec_factory = async_exec_factory
 
         self.observer = None
 
@@ -170,9 +182,13 @@ class Zettarepl:
                 continue
 
             options = notify(self.observer, PeriodicSnapshotTaskStart(task.id))
+            start = time.monotonic()
             try:
                 create_snapshot(self.local_shell, snapshot, task.recursive, task.exclude, options.properties)
             except CreateSnapshotError as e:
+                duration = time.monotonic() - start
+                self.metrics_collector.observe_snapshot_creation(task.id, snapshot.dataset,
+                                                                  task.recursive, False, duration)
                 logger.warning("Error creating %r: %r", snapshot, e)
 
                 if "already exists" in str(e) and legit_step_back:
@@ -181,6 +197,9 @@ class Zettarepl:
                 else:
                     notify(self.observer, PeriodicSnapshotTaskError(task.id, str(e)))
             else:
+                duration = time.monotonic() - start
+                self.metrics_collector.observe_snapshot_creation(task.id, snapshot.dataset,
+                                                                  task.recursive, True, duration)
                 logger.info("Created %r", snapshot)
                 created_snapshots.add(snapshot)
 
@@ -288,7 +307,7 @@ class Zettarepl:
             try:
                 ReplicationTaskLoggingLevelFilter.levels[replication_task.id] = replication_task.logging_level
                 run_replication_tasks(now, self.local_shell, replication_task.transport, shell, [replication_task],
-                                      self.observer)
+                                      self.metrics_collector, self.observer, self.async_exec_factory)
             finally:
                 shell.close()
         except Exception:

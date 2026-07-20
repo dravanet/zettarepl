@@ -48,11 +48,12 @@ class ReplicationTaskDefinitionError(DefinitionError):
 
 
 class Definition:
-    def __init__(self, tasks, max_parallel_replication_tasks, timezone, use_removal_dates, errors):
+    def __init__(self, tasks, max_parallel_replication_tasks, timezone, use_removal_dates, errors, metrics_config=None):
         self.tasks = tasks
         self.max_parallel_replication_tasks = max_parallel_replication_tasks
         self.timezone = timezone
         self.use_removal_dates = use_removal_dates
+        self.metrics_config = metrics_config or {}
 
         self.errors = errors
 
@@ -105,4 +106,5 @@ class Definition:
             raise DefinitionErrors(errors)
 
         return cls(periodic_snapshot_tasks + replication_tasks, max_parallel_replication_tasks, timezone,
-                   data.get("use-removal-dates", False), errors)
+                   data.get("use-removal-dates", False), errors,
+                   metrics_config=data.get("metrics", {}))
