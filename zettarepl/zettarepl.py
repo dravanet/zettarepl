@@ -83,6 +83,7 @@ class Zettarepl:
         self.legit_step_back_until = None
         self.retention_datetime = None
         self.retention_running = False
+        self.retention_pending = False
         self.retention_shells = {}
 
     def set_observer(self, observer):
@@ -328,9 +329,11 @@ class Zettarepl:
 
     def _spawn_retention(self):
         if self.retention_running:
+            self.retention_pending = True
             return
 
         self.retention_running = True
+        self.retention_pending = False
         threading.Thread(
             name=f"retention",
             target=self._run_retention,
@@ -355,6 +358,8 @@ class Zettarepl:
         with self.tasks_lock:
             self.retention_running = False
             self._spawn_pending_tasks()
+            if self.retention_pending:
+                self._spawn_retention()
 
     def _transport_for_replication_tasks(self, replication_tasks):
         return sortedgroupby(replication_tasks, lambda replication_task: replication_task.transport, False)

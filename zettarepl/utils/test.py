@@ -131,7 +131,7 @@ def wait_replication_tasks_to_complete(zettarepl, timeout=300):
 
 def wait_retention_to_complete(zettarepl, timeout=300):
     for i in range(timeout):
-        if not zettarepl.retention_running:
+        if not zettarepl.retention_running and not zettarepl.retention_pending:
             return
 
         time.sleep(1)
