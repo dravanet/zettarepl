@@ -66,6 +66,41 @@ def test__replication_tasks_for_periodic_snapshot_tasks():
     assert zettarepl._replication_tasks_for_periodic_snapshot_tasks([rt1, rt2], [pst1, pst3]) == [rt1]
 
 
+def test__retention_is_retried_when_requested_while_running():
+    with patch("zettarepl.zettarepl.threading.Thread") as thread_cls:
+        zettarepl = Zettarepl(Mock(), Mock(), Mock(), Mock())
+        zettarepl._run_local_retention = Mock()
+        zettarepl._run_remote_retention = Mock()
+
+        with zettarepl.tasks_lock:
+            zettarepl._spawn_retention()
+
+        assert thread_cls.call_count == 1
+        first_retention_args = thread_cls.call_args[1]["args"]
+
+        # A replication finishes while retention is running.
+        with zettarepl.tasks_lock:
+            zettarepl._spawn_retention()
+
+        assert thread_cls.call_count == 1
+        assert zettarepl.retention_pending
+
+        # Finishing the first pass starts the pending pass.
+        zettarepl._run_retention(*first_retention_args)
+
+        assert thread_cls.call_count == 2
+        assert zettarepl.retention_running
+        assert not zettarepl.retention_pending
+        second_retention_args = thread_cls.call_args[1]["args"]
+
+        # Finishing the pending pass without new requests does not loop.
+        zettarepl._run_retention(*second_retention_args)
+
+        assert thread_cls.call_count == 2
+        assert not zettarepl.retention_running
+        assert not zettarepl.retention_pending
+
+
 def test__transport_for_replication_tasks():
     zettarepl = Zettarepl(Mock(), Mock())
     t1 = Mock()
